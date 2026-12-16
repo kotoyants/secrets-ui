@@ -119,6 +119,63 @@ func TestApplyLeaves(t *testing.T) {
 	}
 }
 
+func TestApplyFields(t *testing.T) {
+	pretty := "window.CONFIG = {\n  \"A\": \"/a\",\n  \"B\": \"/b\",\n  \"C\": \"\"\n};\n"
+	tests := []struct {
+		name    string
+		in      string
+		edit    fieldEdit
+		want    string
+		wantErr string
+	}{
+		{"add keeps formatting", pretty, fieldEdit{Add: []newField{{"VITE_X", "1"}, {"Y", "a\"b"}}},
+			"window.CONFIG = {\n  \"A\": \"/a\",\n  \"B\": \"/b\",\n  \"C\": \"\",\n  \"VITE_X\": \"1\",\n  \"Y\": \"a\\\"b\"\n};\n", ""},
+		{"add compact", cfgJS, fieldEdit{Add: []newField{{"Z", "z"}}},
+			strings.Replace(cfgJS, `null}`, `null,"Z":"z"}`, 1), ""},
+		{"delete first", pretty, fieldEdit{Delete: map[int]bool{0: true}},
+			"window.CONFIG = {\n  \"B\": \"/b\",\n  \"C\": \"\"\n};\n", ""},
+		{"delete last", pretty, fieldEdit{Delete: map[int]bool{2: true}},
+			"window.CONFIG = {\n  \"A\": \"/a\",\n  \"B\": \"/b\"\n};\n", ""},
+		{"delete adjacent", pretty, fieldEdit{Delete: map[int]bool{1: true, 2: true}},
+			"window.CONFIG = {\n  \"A\": \"/a\"\n};\n", ""},
+		{"delete all", pretty, fieldEdit{Delete: map[int]bool{0: true, 1: true, 2: true}}, "window.CONFIG = {};\n", ""},
+		{"delete all then add", pretty, fieldEdit{Delete: map[int]bool{0: true, 1: true, 2: true}, Add: []newField{{"N", "n"}}},
+			"window.CONFIG = {\n  \"N\": \"n\"\n};\n", ""},
+		{"delete and re-add same name", pretty, fieldEdit{Delete: map[int]bool{1: true}, Add: []newField{{"B", "new"}}},
+			"window.CONFIG = {\n  \"A\": \"/a\",\n  \"C\": \"\",\n  \"B\": \"new\"\n};\n", ""},
+		{"edit, delete and add", pretty,
+			fieldEdit{Values: map[int]string{0: "/a2", 1: "ignored"}, Delete: map[int]bool{1: true}, Add: []newField{{"D", "d"}}},
+			"window.CONFIG = {\n  \"A\": \"/a2\",\n  \"C\": \"\",\n  \"D\": \"d\"\n};\n", ""},
+		{"nested and array delete", cfgJSON, fieldEdit{Delete: map[int]bool{0: true, 2: true}},
+			`{"links":{},"list":[{"u":"a"}],"odd key":1}`, ""},
+		{"duplicate name", pretty, fieldEdit{Add: []newField{{"A", "x"}}}, "", "Field A already exists."},
+		{"duplicate new names", pretty, fieldEdit{Add: []newField{{"X", "1"}, {"X", "2"}}}, "", "Field X already exists."},
+		{"array root", `["a"]`, fieldEdit{Add: []newField{{"X", "1"}}}, "", "Fields can only be added to an object."},
+		{"bad leaf index", pretty, fieldEdit{Delete: map[int]bool{9: true}}, "", "Invalid form."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st, ok := parseStructured(tt.in)
+			if !ok {
+				t.Fatal("not structured")
+			}
+			got, changed, err := applyFields(tt.in, st, tt.edit)
+			if tt.wantErr != "" {
+				if err == nil || err.Error() != tt.wantErr {
+					t.Fatalf("err = %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want || !changed {
+				t.Fatalf("got %q (changed %v)\nwant %q", got, changed, tt.want)
+			}
+		})
+	}
+}
+
 // fieldsFixture adds front/cfg (tags {front, prod}) with a JS and a JSON config and a plain key.
 func fieldsFixture(t *testing.T) (*secretsFixture, string) {
 	t.Helper()
@@ -242,7 +299,41 @@ func TestSecretFieldsEdit(t *testing.T) {
 	_, body = f.post(t, f.carol, path, form(ver, "PLAIN", "0", "x"))
 	mustContain(t, body, "flash-error", "no longer a JSON/JS config")
 
-	for _, v := range []string{"app.dev.example", "https://api", "https://join", "/mine", "/typed"} {
+	// Delete and add: blank add rows are ignored; a value without a name comes back.
+	ver = f.editVersion(t, f.carol, cfg)
+	_, body = f.do(t, f.carol, http.MethodGet, path+"/edit?view=fields", nil)
+	mustContain(t, body, `name="fd" value="2:config.js"`, `name="nk" value="config.js"`, `name="nk" value="config.json"`)
+	bad := form(ver)
+	bad.Add("nk", "config.js")
+	bad.Add("nn", "")
+	bad.Add("nv", "orphan")
+	bad.Add("fd", "2:config.js")
+	_, body = f.post(t, f.carol, path, bad)
+	mustContain(t, body, "flash-error", "no name", ">\norphan</textarea>", `value="2:config.js" aria-label="Delete N" checked`)
+
+	ok := form(ver)
+	ok.Add("fd", "2:config.js")
+	ok.Add("fd", "4:config.js")
+	for _, nf := range [][2]string{{"VITE_NEW", "https://new"}, {"", ""}} {
+		ok.Add("nk", "config.js")
+		ok.Add("nn", nf[0])
+		ok.Add("nv", nf[1])
+	}
+	_, body = f.post(t, f.carol, path, ok)
+	mustContain(t, body, "Secret saved.")
+	got = f.kubeData(t, "cfg")
+	if want := "window.CONFIG = {\"VITE_API_AUTH_SUFFIX\":\"/auth\",\"VITE_API_URL\":\"https://api\",\"ON\":true,\"VITE_NEW\":\"https://new\"};\n"; got["config.js"] != want {
+		t.Errorf("config.js = %q, want %q", got["config.js"], want)
+	}
+
+	dup := form(f.editVersion(t, f.carol, cfg))
+	dup.Add("nk", "config.js")
+	dup.Add("nn", "ON")
+	dup.Add("nv", "x")
+	_, body = f.post(t, f.carol, path, dup)
+	mustContain(t, body, "flash-error", "Field ON already exists.")
+
+	for _, v := range []string{"app.dev.example", "https://api", "https://join", "/mine", "/typed", "https://new", "orphan"} {
 		if strings.Contains(f.audit.String(), v) {
 			t.Fatalf("value %q in audit log", v)
 		}

@@ -116,8 +116,11 @@ Admin only: import or un-import secrets, edit secret tags, manage roles and user
    or a JS assignment wrapping one (`window.CONFIG = {...};`, `var|let|const X = {...}`; the object must be valid
    JSON). Each such key is shown as a list of leaves addressed by flat paths (`links.join`, `items[0].url`,
    `["odd key"]`); other keys are not shown. Opening it reveals those keys (one audited reveal with
-   `"view": "fields"`). Only leaf **values** can be edited (no adding/removing fields): saving rewrites just the
-   changed leaf tokens in place, so key order, formatting, escapes and the JS wrapper are preserved. Numbers and
+   `"view": "fields"`). On the edit page leaf **values** can be changed, leaves can be **deleted** (with their
+   key and separating comma; an emptied object/array stays as `{}`/`[]`), and new **top-level fields** can be added
+   when the root is an object (value always a JSON string; a name that already exists is rejected). Saving rewrites
+   just those bytes, so key order, formatting, escapes and the JS wrapper of the rest are preserved; added fields go
+   at the end of the root object, copying the indentation and `": "` spacing of its first field. Numbers and
    booleans keep their type (invalid input is rejected); a `null` leaf takes a JSON scalar as typed, otherwise a
    string. Errors re-render the form with the submitted values; `resourceVersion` locking applies.
 
